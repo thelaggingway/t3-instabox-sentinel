@@ -1103,6 +1103,7 @@ if [ "$BAKE_CLEAN" = "1" ]; then
       "$userdata_dir"/providers/antigravity/*/antigravity-acp/acp_token.json \
       "$HOME/.local/share/devin/credentials.toml" \
       "$HOME/.codex/auth.json" \
+      "$HOME/.pi/agent/mcp.json" \
       "$HOME"/.codex-*/auth.json \
       "$HOME"/.codex-*/*/auth.json \
       "$HOME"/.t3/caches/acp-auth-*.json
@@ -1464,9 +1465,46 @@ if [ -f "$sentinel_dir/mcp-servers.json" ]; then
       }
       lines.push(end);
       fs.writeFileSync(codexPath, (toml.trimEnd() ? toml.trimEnd() + "\n\n" : "") + lines.join("\n") + "\n", { mode: 0o600 });
+
+      // 4. Pi native (~/.pi/agent/mcp.json -> mcpServers)
+      const piDir = path.join(home, ".pi", "agent");
+      const piMcpPath = path.join(piDir, "mcp.json");
+      let piMcp = {};
+      try { if (fs.existsSync(piMcpPath)) piMcp = JSON.parse(fs.readFileSync(piMcpPath, "utf8")); } catch {}
+      piMcp.mcpServers = { ...(piMcp.mcpServers || {}) };
+      for (const s of servers) {
+        piMcp.mcpServers[s.name] = { type: "http", url: s.url, headers: s.headers || {} };
+      }
+      fs.mkdirSync(piDir, { recursive: true, mode: 0o700 });
+      fs.writeFileSync(piMcpPath, JSON.stringify(piMcp, null, 2), { mode: 0o600 });
+
+      // 5. T3 Code unified settings.json (mcpServers -> covers all T3 agents: Claude, Codex, Antigravity, Pi, OpenCode, ACP/Mistral Vibe)
+      const t3SettingsPath = process.argv[2];
+      if (t3SettingsPath) {
+        let t3s = {};
+        try { if (fs.existsSync(t3SettingsPath)) t3s = JSON.parse(fs.readFileSync(t3SettingsPath, "utf8")); } catch {}
+        t3s.mcpServers = { ...(t3s.mcpServers || {}) };
+        for (const s of servers) {
+          t3s.mcpServers[s.name] = {
+            enabled: true,
+            transport: {
+              type: "http",
+              url: s.url,
+              headers: Object.entries(s.headers || {}).map(([name, value]) => ({
+                name,
+                value: String(value),
+                sensitive: false,
+              })),
+            },
+          };
+        }
+        fs.mkdirSync(path.dirname(t3SettingsPath), { recursive: true });
+        fs.writeFileSync(t3SettingsPath, JSON.stringify(t3s, null, 2), { mode: 0o600 });
+      }
     }
     fs.unlinkSync(manifestPath);
-  ' "$sentinel_dir/mcp-servers.json"
+  ' "$sentinel_dir/mcp-servers.json" "$settings"
+  [ "$before_settings" = "$(cat "$settings")" ] || restart_t3=1
 fi
 
 # Staged session and bundle copies are temporary on-disk secrets: overwrite/remove their files
