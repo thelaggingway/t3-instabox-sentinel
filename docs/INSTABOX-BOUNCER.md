@@ -53,8 +53,9 @@ Disposable InstaBox VMs (`4cpu-8gb`, restored from credential-free `base-t3`)
 | Provider | Auth Mechanism | Secret Storage | Rotation |
 |---|---|---|---|
 | **Claude Code (Claude Max)** | Official `claude setup-token` (`CLAUDE_CODE_OAUTH_TOKEN`) via InstaBox Org Secrets (`--ai anthropic`), talking directly to `api.anthropic.com` | InstaBox Org Secrets → bridged into VM `/dev/shm/.t3-sentinel-auth/instabox-secrets.systemd` | `claude setup-token` → `instabox secrets set CLAUDE_CODE_OAUTH_TOKEN --ai anthropic` |
-| **Antigravity (`agy`)** | Reusable Google OAuth (`AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`) via `t3.persistProviderSessions: [antigravity]` | `<stateDir>/credentials/antigravity/` on Sentinel → staged into VM `/dev/shm` | Sign out → sign in once in T3 Provider Settings |
-| **Codex (ChatGPT sub)** | Official `codex` OAuth via `t3.persistProviderSessions: [codex]` + quiet-window pre-refresher (`codexPreRefresh`) | `<stateDir>/credentials/codex/` on Sentinel → staged into VM `/dev/shm` | Sign out → sign in once in T3 Provider Settings |
+| **Antigravity (`agy`)** | Reusable Google OAuth (`AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`) via `t3.persistProviderSessions: [antigravity]` (persists both `antigravity-oauth-token` and `antigravity-oauth-token-unified` for `agy` 1.6+) | `<stateDir>/credentials/antigravity/` on Sentinel → staged into VM `/dev/shm` | Sign out → sign in once in T3 Provider Settings, or headless `agy login --no-browser` into an isolated `HOME` |
+| **Codex (ChatGPT sub)** | Official `codex` OAuth via `t3.persistProviderSessions: [codex]` + quiet-window pre-refresher (`codexPreRefresh`) | `<stateDir>/credentials/codex/` on Sentinel → staged into VM `/dev/shm` | Sign out → sign in once in T3 Provider Settings, or headless `CODEX_HOME=... codex login --device-auth` |
+| **Mistral Vibe (`acpRegistry_mistral_vibe`)** | Official Mistral OIDC device flow via `t3.persistProviderSessions: [acpRegistry_mistral_vibe]` + `t3.prepareAcpAgents: [mistral-vibe]` (`oidc_tokens.json` + `auth_mechanism.json`) | `<stateDir>/credentials/acpRegistry_mistral_vibe/` on Sentinel → staged into VM `/dev/shm` | Sign in once in T3 Provider Settings, or headless `VIBE_HOME=...` OIDC device flow |
 | **Pi & OpenCode (Bifrost / OpenAI-compatible)** | Delegated Ed25519 Bouncer `gwt1` token (`12h` TTL) + live `/v1/models` hydration on every boot/resume into `/dev/shm` `pi-models.json` & `opencode.json` + secret-free dynamic plugins | Sealed in Bouncer (`BIFROST_API_KEY`); VMs hold only placeholder `gw_ph_BIFROST_API_KEY` | Rotate `BIFROST_API_KEY` in Bouncer Admin |
 | **GitHub (`git` + `gh`)** | Bouncer reverse mode via `/dev/shm` `GIT_CONFIG_GLOBAL` + scoped `gh` MITM shim (`:8443`, no global `HTTPS_PROXY`, `~/.gitconfig` stays clean) | Sealed in Bouncer (`GH_TOKEN`, must grant private repo `Contents: Read and write` if cloning private repos) | Rotate `GH_TOKEN` in Bouncer Admin |
 
@@ -86,8 +87,18 @@ Running 1-thread-1-VM on InstaBox in production surfaced several non-obvious edg
 
 6. **Fail-Closed Deletion Safety & Scope-Split InstaBox Keys:**
    - Start in `deletionGate.mode: quarantine` while validating, then flip to `deletionGate.mode: verified`.
-   - Mint **two** InstaBox API keys: `INSTABOX_API_KEY` (`machines:read,machines:write,images:read` — zero delete permissions) and `INSTABOX_DELETE_API_KEY` (`machines:read,machines:delete`).
+   - Mint **two** InstaBox API keys:
+     - `INSTABOX_API_KEY`: `machines:read, machines:write, images:read, images:write` (zero `machines:delete` permission; `images:write` is required for `POST /machines/{id}/snapshots` during `bake base`; omit `images:delete` if you want old `base-t3--*` snapshots preserved as rollbacks, or add `images:delete` for auto-pruning).
+     - `INSTABOX_DELETE_API_KEY`: `machines:read, machines:delete` (used only by the deletion gate and temp bake-VM cleanup).
    - Bake builders force `vault: false, secrets: []` and run `buildBouncerBakeCleanupScript()` before snapshotting so zero credentials ever land in `base-t3`.
+
+7. **`t3os` Template + `baseBakeCmd` (Pi & Mistral Vibe) + `agy` 1.6+ Unified Tokens:**
+   - InstaBox's `t3os` template (Ubuntu 26.04 with private virtual screen per Claude Code / Codex session, `google-chrome`, `gh`, `claude`, `codex`, `opencode`, Node, Bun, `uv`, Go, Rust; available on Free, Pro, and Builder plans) works cleanly with `t3-sentinel`'s `bake base`.
+   - Use `boat.baseBakeCmd` to install `@earendil-works/pi-coding-agent` into user-owned `/opt/npm` (symlinked to `/usr/local/bin/pi`) and seed `~/.vibe/config.toml`, paired with `t3.prepareAcpAgents: [mistral-vibe]` so both **Pi + Bifrost** and **Mistral Vibe** are ready on every VM boot.
+   - `antigravity-cli` 1.6+ stores its OAuth payload in `antigravity-oauth-token-unified` (while `antigravity-oauth-token-unified-session` is a 0-byte marker file); `DRIVER_CREDENTIALS.antigravity` persists both `antigravity-oauth-token` and `antigravity-oauth-token-unified`.
+
+8. **Hub `/pair` URLs Belong in T3 Code's Environment Switcher, Not a Browser Tab:**
+   - Opening `https://instabox.example.com/pair#token=...` directly in Chrome returns `HTTP 401 {"error":"unauthorized"}` by design—the Hub is a pure T3 WebSocket/RPC backend, not a standalone web frontend. Paste `/pair#token=...` into T3 Desktop, T3 Mobile, or an existing T3 Web UI's **Add Environment** dialog (or pass `--pairing-code` to `t3 environment link`). Open `https://instabox-ctrl.example.com` in Chrome for the Sentinel dashboard.
 
 ---
 
@@ -100,14 +111,16 @@ stateDir: /path/to/state/t3-sentinel
 
 provider:
   type: instabox
-  apiKey: ${INSTABOX_API_KEY}             # machines:read,machines:write,images:read (no delete)
+  apiKey: ${INSTABOX_API_KEY}             # machines:read,machines:write,images:read,images:write (no machines:delete)
   deleteApiKey: ${INSTABOX_DELETE_API_KEY} # machines:read,machines:delete (deletion gate only)
+  templateId: t3os                        # or `universal` (Debian 13 + Docker)
+  portAccess: private
+  idleSuspendMinutes: 30                  # 30m native InstaBox outage backstop
+  vault: false
   secrets:
     - CLAUDE_CODE_OAUTH_TOKEN
-  autoSuspendAfterSeconds: 1800           # 30m native InstaBox outage backstop
 
 hub:
-  enabled: true
   host: instabox.example.com
   label: InstaBox
   maxSandboxes: 12
@@ -116,10 +129,17 @@ hub:
     mode: desktop-proxy
 
 boat:
-  sandboxPrefix: t3s-ib
+  sandboxPrefix: t3s-ib-
   defaultSize: 4cpu-8gb
   baseSnapshot: base-t3
   provisioningMode: base-only
+  baseBakeCmd: |
+    set -euo pipefail
+    sudo mkdir -p /opt/npm && sudo chown -R "$(id -un):$(id -gn)" /opt/npm
+    npm install -g --prefix /opt/npm @earendil-works/pi-coding-agent
+    sudo ln -sfn /opt/npm/bin/pi /usr/local/bin/pi
+    mkdir -p "$HOME/.vibe" && chmod 700 "$HOME/.vibe"
+    printf 'active_model = "mistral-large-4-0"\nexperimental_enable_model_catalog = true\ntheme = "auto"\n' > "$HOME/.vibe/config.toml"
   sleepAfterSecs: 600                     # 10m app-aware idle sleep
   archiveGraceSecs: 20
   archiveAction: delete
@@ -130,9 +150,14 @@ boat:
 t3:
   channel: nightly
   version: latest
+  installProviders:
+    - antigravity
+  prepareAcpAgents:
+    - mistral-vibe
   persistProviderSessions:
     - antigravity
     - codex
+    - acpRegistry_mistral_vibe
 
 bouncer:
   enabled: true
@@ -141,7 +166,7 @@ bouncer:
   reverseUrl: https://proxy.example.com:8443 # direct non-443 gwd TLS bypasses InstaBox :443 burst limit
   proxyUrl: https://proxy.example.com:8443   # scoped `gh` MITM shim
   tokenTtlSecs: 43200                        # 12h per-VM TTL (under 24h delegated key cap)
-  githubSecret: GH_TOKEN
+  githubSecretName: GH_TOKEN
   shims:
     - gh
   bifrost:
@@ -150,8 +175,8 @@ bouncer:
 
 codexPreRefresh:
   enabled: true
-  maxAgeHours: 96
-  checkIntervalMins: 60
+  maxAgeDays: 4
+  codexBin: /path/to/codex
 
 deletionGate:
   mode: verified                             # start with `quarantine`, flip to `verified` after canary
@@ -167,7 +192,7 @@ security:
 
 projects:
   scratch:
-    kind: scratch
+    snapshot: base-t3
     workdir: /home/user
 ```
 
@@ -192,10 +217,10 @@ projects:
    - Route `instabox-ctrl.example.com` → `http://127.0.0.1:8080` (**protected** by Cloudflare Access + `security.cloudflareAccess` in `sentinel.yaml`).
    - Add an explicit Cloudflare Access **Bypass** application for `instabox-ctrl.example.com/internal/watchdog` (per-VM bearer-signed heartbeats).
 4. **Bake credential-free `base-t3` (`4cpu-8gb`):**
-   - Build a clean `universal` snapshot with `--no-vault --secrets none`, install `t3`, `@earendil-works/pi-coding-agent`, `agy`, `opencode`, `claude`, `codex`, run `sudo chown -R <user>:<user> /opt/npm`, run `buildBouncerBakeCleanupScript()`, and snapshot as `base-t3`.
+   - Run `bun run src/index.ts bake base` against `templateId: t3os` (or `universal`) — `baseBakeCmd` + `provision-base.sh` automatically install `t3`, `@earendil-works/pi-coding-agent` into user-owned `/opt/npm`, `agy`, `mistral-vibe`, `opencode`, `claude`, `codex`, run `buildBouncerBakeCleanupScript()`, and snapshot cleanly as `base-t3`.
 5. **Pair once & sign in once:**
-   - Run `bun run sentinel pair hub` and pair `https://instabox.example.com` in T3 Desktop, T3 Mobile, and any linked T3 Code servers.
-   - Sign in once to Antigravity and Codex in the InstaBox environment's Provider Settings; Sentinel captures them into `<stateDir>/credentials/`.
+   - Run `bun run src/index.ts pair hub` and paste `https://instabox.example.com/pair#token=...` into T3 Desktop, T3 Mobile, or an existing T3 Web UI's **Add Environment** dialog (not directly into a browser address bar), or link servers via `t3 environment link https://instabox.example.com --pairing-code <token> --access full-access`.
+   - Sign in once to Antigravity, Codex, and Mistral Vibe in the InstaBox environment's Provider Settings (or pre-capture isolated credentials directly on the Sentinel host via headless `codex login --device-auth`, `agy login --no-browser`, and Vibe OIDC device flow into `<stateDir>/credentials/` without touching the host's own CLI logins).
 6. **Validate with the 8–10 VM concurrency canary:**
    ```bash
    SENTINEL_CONFIG=/path/to/sentinel.yaml bun run scripts/canary-fleet.ts --count 8 --size 4cpu-8gb --snapshot base-t3
