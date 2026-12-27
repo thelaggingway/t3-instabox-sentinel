@@ -148,6 +148,249 @@ function codexAuthFreshness(content: Buffer): string | null {
   return tokens && typeof tokens.access_token === "string" ? jwtIatIso(tokens.access_token) : null;
 }
 
+/** Parses the inner JSON payload of Mistral Vibe's `oidc_tokens.json` (`entries["cli-oidc:v1:tokens:fallback"]`). */
+function parseMistralOidcPayload(content: Buffer): {
+  envelope: Record<string, unknown>;
+  entryKey: string;
+  entryIsString: boolean;
+  tokens: Record<string, unknown>;
+} | null {
+  const envelope = jsonObject(content);
+  if (!envelope) return null;
+  const entries =
+    envelope.entries !== null && typeof envelope.entries === "object" && !Array.isArray(envelope.entries)
+      ? (envelope.entries as Record<string, unknown>)
+      : null;
+  if (!entries) return null;
+  const entryKey =
+    Object.prototype.hasOwnProperty.call(entries, "cli-oidc:v1:tokens:fallback")
+      ? "cli-oidc:v1:tokens:fallback"
+      : Object.keys(entries).find((k) => k.startsWith("cli-oidc:v1:tokens"));
+  if (!entryKey) return null;
+  const rawEntry = entries[entryKey];
+  if (typeof rawEntry === "string") {
+    try {
+      const parsed = JSON.parse(rawEntry) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return { envelope, entryKey, entryIsString: true, tokens: parsed as Record<string, unknown> };
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  }
+  if (rawEntry && typeof rawEntry === "object" && !Array.isArray(rawEntry)) {
+    return { envelope, entryKey, entryIsString: false, tokens: rawEntry as Record<string, unknown> };
+  }
+  return null;
+}
+
+function mistralOidcIsValid(content: Buffer): boolean {
+  const parsed = parseMistralOidcPayload(content);
+  if (!parsed) return false;
+  return nonEmptyString(parsed.tokens.access_token) && nonEmptyString(parsed.tokens.refresh_token);
+}
+
+function mistralOidcExpiry(content: Buffer): string | null {
+  const parsed = parseMistralOidcPayload(content);
+  if (!parsed || !nonEmptyString(parsed.tokens.access_token)) return null;
+  const exp = parsed.tokens.expires_at;
+  if (typeof exp !== "number" || !Number.isFinite(exp) || exp <= 0) return null;
+  const ms = exp * 1000;
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+}
+
+function jwtExpSeconds(token: string): number | null {
+  const segment = token.trim().split(".")[1];
+  if (!segment) return null;
+  try {
+    const payload = JSON.parse(Buffer.from(segment, "base64url").toString("utf8")) as { exp?: unknown };
+    return typeof payload.exp === "number" && Number.isFinite(payload.exp) && payload.exp > 0 ? payload.exp : null;
+  } catch {
+    return null;
+  }
+}
+
+export interface MistralOidcRefreshResult {
+  instanceId: string;
+  status: "fresh" | "refreshed" | "missing" | "failed";
+  expiresAt?: string;
+  reason?: string;
+}
+
+const mistralRefreshInFlight = new Map<string, Promise<MistralOidcRefreshResult>>();
+const mistralTokenEndpointCache = new Map<string, string>();
+
+async function resolveMistralTokenEndpoint(issuer: string, fetchFn: typeof fetch): Promise<string> {
+  const normalized = issuer.replace(/\/+$/, "");
+  const cached = mistralTokenEndpointCache.get(normalized);
+  if (cached) return cached;
+  try {
+    const res = await fetchFn(`${normalized}/.well-known/openid-configuration`, {
+      signal: AbortSignal.timeout(8_000),
+    });
+    if (res.ok) {
+      const meta = (await res.json()) as { token_endpoint?: unknown };
+      if (typeof meta.token_endpoint === "string" && meta.token_endpoint.startsWith("https://")) {
+        mistralTokenEndpointCache.set(normalized, meta.token_endpoint);
+        return meta.token_endpoint;
+      }
+    }
+  } catch {
+    // Fall back to Mistral's documented OIDC token endpoint.
+  }
+  const fallback = `${normalized}/oauth2/token`;
+  mistralTokenEndpointCache.set(normalized, fallback);
+  return fallback;
+}
+
+/**
+ * Serialized host-side pre-refresh for Mistral Vibe's stored `oidc_tokens.json` credentials.
+ * Mistral OIDC uses short-lived tokens (15m id_token, 60m access_token) plus single-use rotating
+ * refresh tokens. Refreshing once on the Sentinel host before parallel VMs spawn prevents
+ * refresh-token races inside VMs that would otherwise revoke the stored session.
+ */
+export async function refreshMistralOidcIfNeeded(
+  stateDir: string,
+  opts: { leewayMs?: number; fetchFn?: typeof fetch } = {},
+): Promise<MistralOidcRefreshResult[]> {
+  const baseDir = join(stateDir, "credentials");
+  if (!existsSync(baseDir)) return [];
+  const fetchFn = opts.fetchFn ?? fetch;
+  const leewayMs = opts.leewayMs ?? 5 * 60_000;
+
+  let entries: string[];
+  try {
+    entries = readdirSync(baseDir);
+  } catch {
+    return [];
+  }
+
+  const tasks: Array<Promise<MistralOidcRefreshResult>> = [];
+  for (const instanceId of entries) {
+    if (!PROVIDER_INSTANCE_ID_RE.test(instanceId)) continue;
+    const dir = join(baseDir, instanceId);
+    const filePath = join(dir, "oidc_tokens.json");
+    if (!existsSync(filePath)) continue;
+
+    const existing = mistralRefreshInFlight.get(filePath);
+    if (existing) {
+      tasks.push(existing);
+      continue;
+    }
+
+    const run = (async (): Promise<MistralOidcRefreshResult> => {
+      try {
+        const raw = readFileSync(filePath);
+        const parsed = parseMistralOidcPayload(raw);
+        if (!parsed) {
+          return { instanceId, status: "failed", reason: "Stored oidc_tokens.json could not be parsed" };
+        }
+        const { envelope, entryKey, entryIsString, tokens } = parsed;
+        const accessExpMs = typeof tokens.expires_at === "number" ? tokens.expires_at * 1000 : 0;
+        const idExpMs = typeof tokens.id_token_expires_at === "number" ? tokens.id_token_expires_at * 1000 : accessExpMs;
+        const soonestExpMs = Math.min(accessExpMs, idExpMs > 0 ? idExpMs : accessExpMs);
+        const nowMs = Date.now();
+
+        if (soonestExpMs - nowMs > leewayMs) {
+          return {
+            instanceId,
+            status: "fresh",
+            expiresAt: new Date(accessExpMs).toISOString(),
+          };
+        }
+
+        const issuer = nonEmptyString(tokens.issuer) ? tokens.issuer : "https://auth.mistral.ai";
+        const clientId = nonEmptyString(tokens.client_id) ? tokens.client_id : "";
+        const refreshToken = nonEmptyString(tokens.refresh_token) ? tokens.refresh_token : "";
+        if (!clientId || !refreshToken) {
+          return { instanceId, status: "failed", reason: "Missing client_id or refresh_token in stored oidc_tokens.json" };
+        }
+
+        const tokenEndpoint = await resolveMistralTokenEndpoint(issuer, fetchFn);
+        const body = new URLSearchParams({
+          grant_type: "refresh_token",
+          client_id: clientId,
+          refresh_token: refreshToken,
+        });
+        if (nonEmptyString(tokens.audience)) {
+          body.set("audience", tokens.audience);
+        }
+
+        const res = await fetchFn(tokenEndpoint, {
+          method: "POST",
+          headers: {
+            "content-type": "application/x-www-form-urlencoded",
+            accept: "application/json",
+          },
+          body: body.toString(),
+          signal: AbortSignal.timeout(15_000),
+        });
+
+        const payload = (await res.json().catch(() => ({}))) as {
+          access_token?: unknown;
+          refresh_token?: unknown;
+          id_token?: unknown;
+          expires_in?: unknown;
+          error?: unknown;
+          error_description?: unknown;
+        };
+
+        if (!res.ok || !nonEmptyString(payload.access_token)) {
+          const detail = [payload.error, payload.error_description].filter((v) => typeof v === "string" && v).join(": ");
+          return {
+            instanceId,
+            status: "failed",
+            reason: detail || `HTTP ${res.status} from ${tokenEndpoint}`,
+          };
+        }
+
+        const expiresInSecs =
+          typeof payload.expires_in === "number" && Number.isFinite(payload.expires_in) && payload.expires_in > 0
+            ? payload.expires_in
+            : 3600;
+        const nextExpiresAt = Date.now() / 1000 + expiresInSecs;
+        const nextIdToken = nonEmptyString(payload.id_token) ? payload.id_token : tokens.id_token;
+        const nextIdTokenExp =
+          nonEmptyString(payload.id_token)
+            ? (jwtExpSeconds(payload.id_token) ?? nextExpiresAt)
+            : (typeof tokens.id_token_expires_at === "number" ? tokens.id_token_expires_at : nextExpiresAt);
+
+        const nextTokens: Record<string, unknown> = {
+          ...tokens,
+          access_token: payload.access_token,
+          refresh_token: nonEmptyString(payload.refresh_token) ? payload.refresh_token : refreshToken,
+          ...(nextIdToken !== undefined ? { id_token: nextIdToken } : {}),
+          expires_at: nextExpiresAt,
+          id_token_expires_at: nextIdTokenExp,
+        };
+
+        const nextEntries = {
+          ...(envelope.entries as Record<string, unknown>),
+          [entryKey]: entryIsString ? JSON.stringify(nextTokens) : nextTokens,
+        };
+        const nextEnvelope = { ...envelope, entries: nextEntries };
+        writeAtomic0600(baseDir, dir, filePath, Buffer.from(`${JSON.stringify(nextEnvelope, null, 2)}\n`, "utf8"));
+
+        return {
+          instanceId,
+          status: "refreshed",
+          expiresAt: new Date(nextExpiresAt * 1000).toISOString(),
+        };
+      } catch (err) {
+        return { instanceId, status: "failed", reason: redactForLog(err) };
+      } finally {
+        mistralRefreshInFlight.delete(filePath);
+      }
+    })();
+
+    mistralRefreshInFlight.set(filePath, run);
+    tasks.push(run);
+  }
+
+  return Promise.all(tasks);
+}
+
 /**
  * Credential locations per T3 provider driver, or `acpRegistry:<agentId>` for ACP Registry agents
  * (one driver runs many agents, each storing its sign-in its own way). Add an entry to make it syncable.
@@ -187,7 +430,12 @@ export const DRIVER_CREDENTIALS: Record<string, DriverCredentialSpec> = {
   },
   "acpRegistry:mistral-vibe": {
     files: [
-      { name: "oidc_tokens.json", homePath: () => ".vibe/oidc_tokens.json" },
+      {
+        name: "oidc_tokens.json",
+        homePath: () => ".vibe/oidc_tokens.json",
+        expiry: mistralOidcExpiry,
+        validate: mistralOidcIsValid,
+      },
       { name: "auth_mechanism.json", homePath: () => ".vibe/auth_mechanism.json", companion: true },
       { name: "acp-auth.json", homePath: (id) => acpAuthFlagPath(id), companion: true },
     ],

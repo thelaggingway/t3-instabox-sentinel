@@ -4,6 +4,13 @@ import { basename, join } from "node:path";
 import { tmpdir } from "node:os";
 import type { ServerWebSocket } from "bun";
 import { CodexQuietPreRefresher } from "./codex-prerefresh.ts";
+import { refreshMistralOidcIfNeeded } from "./provider-sessions.ts";
+import {
+  clampVmSizeToCap,
+  extractVmSizeFromPayload,
+  normalizeRequestedVmSize,
+  type AllowedVmSize,
+} from "./vm-sizing.ts";
 import type { DeletionTrigger } from "./deletion-gate.ts";
 import type { WebSocketUpgradeServer } from "./ws-upgrade.ts";
 import {
@@ -1519,6 +1526,9 @@ export class HubServer {
   private readonly initialConfigT3Version: string;
   /** Settings updates and overlay replays run one at a time, in arrival order. */
   private settingsQueue: Promise<unknown> = Promise.resolve();
+  /** Short-lived per-thread VM size reservations from UI composer or inline `[vm:...]` directives. */
+  private readonly pendingThreadSizes = new Map<string, { size: AllowedVmSize; expiresAt: number }>();
+  private mistralPreRefreshTimer: ReturnType<typeof setInterval> | null = null;
   /** Overlay replay of each VM's latest connection, awaited before a spawned or woken VM is used. */
   private readonly settingsReplays = new Map<string, Promise<void>>();
   /** A VM's settings after its replay on the current connection; newer than its boot snapshot. */
@@ -1836,8 +1846,8 @@ export class HubServer {
           });
           return id;
         },
-        spawnSandboxForThread: (projectKey, threadId, onProgress) =>
-          this.spawnSandboxForThread(projectKey, threadId, onProgress),
+        spawnSandboxForThread: (projectKey, threadId, onProgress, requestedSize) =>
+          this.spawnSandboxForThread(projectKey, threadId, onProgress, requestedSize),
         registerPendingLaunch: (input) => this.registerExternalPendingLaunch(input),
         updatePendingLaunch: (threadId, update) => this.updateExternalPendingLaunch(threadId, update),
         completePendingLaunch: (threadId, sb, completion) => this.completeExternalPendingLaunch(threadId, sb, completion),
@@ -1936,6 +1946,51 @@ export class HubServer {
     // No heartbeat arrives to report a VM whose heartbeat stopped: a sweep does
     this.vmHealthTimer = setInterval(() => this.sweepVmHealth(), 60_000);
     (this.vmHealthTimer as { unref?: () => void }).unref?.();
+    // Keep Mistral Vibe's short-lived OIDC tokens (15m id_token, 60m access_token) rotated cleanly on the host
+    const refreshMistral = () => {
+      void refreshMistralOidcIfNeeded(this.config.stateDir).then((results) => {
+        for (const r of results) {
+          if (r.status === "refreshed") {
+            console.log(`[mistral-prerefresh] rotated stored oidc_tokens.json for ${r.instanceId} (expires=${r.expiresAt})`);
+          } else if (r.status === "failed") {
+            console.warn(`[mistral-prerefresh] refresh failed for ${r.instanceId}: ${r.reason}`);
+          }
+        }
+      });
+    };
+    this.mistralPreRefreshTimer = setInterval(refreshMistral, 10 * 60_000);
+    (this.mistralPreRefreshTimer as { unref?: () => void }).unref?.();
+    setTimeout(refreshMistral, 20_000).unref?.();
+  }
+
+  /** Pre-reserves a VM size (clamped to 16cpu-32gb) for an upcoming thread launch from UI or API. */
+  reserveThreadSize(
+    threadId: string,
+    rawSize: string,
+    ttlMs = 10 * 60_000,
+  ): { ok: true; size: AllowedVmSize } | { ok: false; error: string } {
+    const cleanId = threadId.trim();
+    if (!cleanId) return { ok: false, error: "threadId is required" };
+    const normalized = normalizeRequestedVmSize(rawSize);
+    if (!normalized) {
+      return {
+        ok: false,
+        error: `Unsupported VM size "${rawSize}". Supported: 2cpu-4gb, 4cpu-8gb, 8cpu-16gb, 16cpu-32gb.`,
+      };
+    }
+    const now = Date.now();
+    for (const [k, v] of this.pendingThreadSizes) {
+      if (v.expiresAt <= now) this.pendingThreadSizes.delete(k);
+    }
+    this.pendingThreadSizes.set(cleanId, { size: normalized, expiresAt: now + ttlMs });
+    return { ok: true, size: normalized };
+  }
+
+  private consumeReservedThreadSize(threadId: string): AllowedVmSize | null {
+    const entry = this.pendingThreadSizes.get(threadId);
+    if (!entry) return null;
+    this.pendingThreadSizes.delete(threadId);
+    return entry.expiresAt > Date.now() ? entry.size : null;
   }
 
   /** Runs the VM health sweep: `silent` VMs, reminders, forgetting VMs that left running. Never throws. */
@@ -2148,6 +2203,8 @@ export class HubServer {
     this.parkedSweepTimer = null;
     if (this.vmHealthTimer) clearInterval(this.vmHealthTimer);
     this.vmHealthTimer = null;
+    if (this.mistralPreRefreshTimer) clearInterval(this.mistralPreRefreshTimer);
+    this.mistralPreRefreshTimer = null;
     this.shellStore.flush();
     for (const timer of this.pauseRetries.values()) clearTimeout(timer);
     this.pauseRetries.clear();
@@ -4377,10 +4434,14 @@ export class HubServer {
       const hubProjectId = String(payload.projectId ?? "");
       const threadId = typeof payload.threadId === "string" && payload.threadId ? payload.threadId : randomUUID();
       const reuse = payload.reuseExistingThread === true;
+      const { size: directiveSize, cleanedPayload } = extractVmSizeFromPayload(payload);
+      if (directiveSize && !this.pendingThreadSizes.has(threadId)) {
+        this.reserveThreadSize(threadId, directiveSize);
+      }
 
       const expired = this.expiredThread(threadId);
       if (expired) {
-        this.sendTypedFailure(ws, reqId, "orchestration.launchThread", payload, expiredNoticeFor(expired, this.parkedTtlMs));
+        this.sendTypedFailure(ws, reqId, "orchestration.launchThread", cleanedPayload, expiredNoticeFor(expired, this.parkedTtlMs));
         return;
       }
       const pending = this.pendingThreads.get(threadId);
@@ -4392,18 +4453,18 @@ export class HubServer {
       if (!pending && !this.threadToSandbox.has(threadId)) {
         const projectKey = this.projectKeyFromHubId(hubProjectId);
         if (!projectKey) {
-          this.sendTypedFailure(ws, reqId, "orchestration.launchThread", payload, `Unknown projectId "${hubProjectId}"`);
+          this.sendTypedFailure(ws, reqId, "orchestration.launchThread", cleanedPayload, `Unknown projectId "${hubProjectId}"`);
           return;
         }
-        const input = placeholderInputFrom("launch", payload, threadId, hubProjectId);
+        const input = placeholderInputFrom("launch", cleanedPayload, threadId, hubProjectId);
         // Without the fields a placeholder needs, keep the awaited launch below
         if (input) {
           const limit = await this.ensureHubCapacityForLaunch();
           if (limit) {
-            this.sendTypedFailure(ws, reqId, "orchestration.launchThread", payload, limit);
+            this.sendTypedFailure(ws, reqId, "orchestration.launchThread", cleanedPayload, limit);
             return;
           }
-          const started = this.startPendingLaunch("launch", projectKey, { ...payload, threadId }, input);
+          const started = this.startPendingLaunch("launch", projectKey, { ...cleanedPayload, threadId }, input);
           // No `sequence`: the client then waits for the first message by id, which the placeholder holds
           sendRpcExitSuccess(ws, reqId, { threadId, projection: started.pending.record.projection, resumed: false });
           return;
@@ -4419,12 +4480,12 @@ export class HubServer {
           sendRpcExitFailure(ws, reqId, `Unknown projectId "${hubProjectId}"`);
           return;
         }
-        sb = await this.spawnSandboxForThread(projectKey, threadId);
+        sb = await this.spawnSandboxForThread(projectKey, threadId, undefined, directiveSize ?? undefined);
       }
 
       const bridge = await this.ensureBridgeOpen(sb);
       const nextPayload = await this.replayStagedAttachmentsInPayload(sb, bridge, {
-        ...payload,
+        ...cleanedPayload,
         threadId,
         projectId: sb.vmProjectId,
       });
@@ -4461,6 +4522,10 @@ export class HubServer {
       if (cmdType === "thread.create") {
         const hubProjectId = String(payload.projectId ?? "");
         const threadId = String(payload.threadId ?? randomUUID());
+        const { size: directiveSize, cleanedPayload } = extractVmSizeFromPayload(payload);
+        if (directiveSize && !this.pendingThreadSizes.has(threadId)) {
+          this.reserveThreadSize(threadId, directiveSize);
+        }
         const projectKey = this.projectKeyFromHubId(hubProjectId);
         if (!projectKey) {
           sendRpcExitFailure(ws, reqId, `Unknown projectId "${hubProjectId}"`);
@@ -4472,23 +4537,23 @@ export class HubServer {
         }
         const input = this.threadToSandbox.has(threadId)
           ? null
-          : placeholderInputFrom("create", payload, threadId, hubProjectId);
+          : placeholderInputFrom("create", cleanedPayload, threadId, hubProjectId);
         if (input) {
           const limit = await this.ensureHubCapacityForLaunch();
           if (limit) {
-            this.sendTypedFailure(ws, reqId, "orchestration.dispatchCommand", payload, limit);
+            this.sendTypedFailure(ws, reqId, "orchestration.dispatchCommand", cleanedPayload, limit);
             return;
           }
-          const started = this.startPendingLaunch("create", projectKey, { ...payload, threadId }, input);
+          const started = this.startPendingLaunch("create", projectKey, { ...cleanedPayload, threadId }, input);
           sendRpcExitSuccess(ws, reqId, { sequence: started.sequence });
           return;
         }
-        const sb = await this.spawnSandboxForThread(projectKey, threadId);
+        const sb = await this.spawnSandboxForThread(projectKey, threadId, undefined, directiveSize ?? undefined);
         const bridge = await this.ensureBridgeOpen(sb);
         const forwarded = await this.replayStagedAttachmentsInPayload(
           sb,
           bridge,
-          rewriteSandboxProjectIds(payload, sb, "to-vm") as Record<string, unknown>,
+          rewriteSandboxProjectIds(cleanedPayload, sb, "to-vm") as Record<string, unknown>,
         );
         const exit = await bridge.callUnary("orchestration.dispatchCommand", forwarded, 60_000);
         if (exit._tag === "Success") {
@@ -7664,6 +7729,7 @@ export class HubServer {
     projectKey: string,
     threadId: string,
     onProgress?: (update: { sandboxId?: string | null; phase?: HubSandboxPhase; step: string }) => void,
+    requestedSize?: string,
   ): Promise<HubSandboxRecord> {
     const existingPromise = this.inFlightSpawns.get(threadId);
     if (existingPromise) return existingPromise;
@@ -7674,7 +7740,7 @@ export class HubServer {
       if (sb && sb.phase === "running") return sb;
     }
 
-    const promise = this.doSpawnSandboxForThread(projectKey, threadId, onProgress).finally(() => {
+    const promise = this.doSpawnSandboxForThread(projectKey, threadId, onProgress, requestedSize).finally(() => {
       this.inFlightSpawns.delete(threadId);
     });
     this.inFlightSpawns.set(threadId, promise);
@@ -7685,6 +7751,7 @@ export class HubServer {
     projectKey: string,
     threadId: string,
     onProgress?: (update: { sandboxId?: string | null; phase?: HubSandboxPhase; step: string }) => void,
+    requestedSize?: string,
   ): Promise<HubSandboxRecord> {
     const allProjects = this.state.getAllProjects(this.config);
     const project = allProjects[projectKey];
@@ -7776,7 +7843,18 @@ export class HubServer {
       }
     }
 
-    const size = project.size ?? this.config.boat.defaultSize;
+    const mistralResults = await refreshMistralOidcIfNeeded(this.config.stateDir).catch(() => []);
+    for (const r of mistralResults) {
+      if (r.status === "refreshed") {
+        console.log(`[mistral-prerefresh] refreshed stored oidc_tokens.json for ${r.instanceId} (expires=${r.expiresAt})`);
+      } else if (r.status === "failed") {
+        console.warn(`[mistral-prerefresh] pre-spawn refresh failed for ${r.instanceId}: ${r.reason}`);
+      }
+    }
+
+    const reservedSize = this.consumeReservedThreadSize(threadId);
+    const explicitSize = reservedSize ?? (requestedSize ? normalizeRequestedVmSize(requestedSize) : null);
+    const size = clampVmSizeToCap(explicitSize ?? project.size ?? this.config.boat.defaultSize);
     const shortThread = threadId.replace(/[^a-z0-9]/gi, "").slice(0, 6).toLowerCase() || "chat";
     const sandboxName = `${this.config.boat.sandboxPrefix}hub-${shortThread}-${Date.now().toString(36)}`;
     const watchdogSecret = randomToken(32);
@@ -7918,7 +7996,7 @@ export class HubServer {
       emitStage("fetch", `Creating ${this.boat.name} VM (${size}) from ${snapshotToUse ?? "base image"}...`, 15);
       notifyProgress("booting", `Creating ${this.boat.name} VM (${size}) from ${snapshotToUse ?? "base image"}...`);
       console.log(
-        `[hub] spawning fresh VM ${sandboxName} via ${this.boat.name} for project="${projectKey}" thread=${threadId} (snapshot=${snapshotToUse ?? "base-image"})`,
+        `[hub] spawning fresh VM ${sandboxName} via ${this.boat.name} for project="${projectKey}" thread=${threadId} size=${size} (snapshot=${snapshotToUse ?? "base-image"})`,
       );
       lap("prepare");
       // The reaper deletes prefixed VMs it doesn't know; hold it off until create() returns the ID

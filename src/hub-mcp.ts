@@ -19,6 +19,7 @@ import { withStoppedRunProjection } from "./hub-placeholder.ts";
 import { compareSearchMatches, dedupeSearchMatches, normalizeSearchQuery, type SavedThreadSearch } from "./hub-search.ts";
 import { repositoryIdentityFor } from "./repository-identity.ts";
 import { clientIpFromRequest, rateLimitedResponse, type AuthRateLimiter } from "./security.ts";
+import { extractVmSizeDirective } from "./vm-sizing.ts";
 import {
   buildAutoProjectConfig,
   countsTowardHubLimit,
@@ -81,6 +82,7 @@ export interface HubPendingLaunch {
   linkOrigin?: HubThreadLinkOriginRecord;
   delegatedFrom?: HubDelegatedFrom;
   launchedRunId?: string | null;
+  requestedSize?: string;
 }
 
 export interface RepositoryIdentity {
@@ -212,6 +214,7 @@ export interface HubMcpBridge {
     projectKey: string,
     threadId: string,
     onProgress?: (update: { sandboxId?: string | null; phase?: HubSandboxPhase; step: string }) => void,
+    requestedSize?: string,
   ) => Promise<HubSandboxRecord>;
   /** Registers the Hub-served placeholder for an MCP launch without starting Hub's own launch driver. */
   registerPendingLaunch: (input: HubExternalPendingLaunchInput) => void;
@@ -3242,13 +3245,31 @@ export class HubMcpHandler {
       });
     }
 
+    let requestedSize: string | undefined;
+    let effectiveMessage = message;
+    let effectiveTitle = title;
+    if (effectiveMessage) {
+      const msgRes = extractVmSizeDirective(effectiveMessage);
+      if (msgRes.size) {
+        requestedSize = msgRes.size;
+        effectiveMessage = msgRes.cleanedText || effectiveMessage;
+      }
+    }
+    if (effectiveTitle) {
+      const titleRes = extractVmSizeDirective(effectiveTitle);
+      if (titleRes.size) {
+        if (!requestedSize) requestedSize = titleRes.size;
+        effectiveTitle = titleRes.cleanedText || effectiveTitle;
+      }
+    }
+
     const now = new Date().toISOString();
     const pending: HubPendingLaunch = {
       threadId,
       projectKey,
       projectId,
-      title,
-      message,
+      title: effectiveTitle,
+      message: effectiveMessage,
       workspaceStrategy,
       runtimeMode,
       interactionMode,
@@ -3258,9 +3279,10 @@ export class HubMcpHandler {
       updatedAt: now,
       sandboxId: null,
       phase: "booting",
-      step: `Spawning isolated ${this.bridge.providerName()} VM for ${projectKey}...`,
+      step: `Spawning isolated ${this.bridge.providerName()} VM${requestedSize ? ` (${requestedSize})` : ""} for ${projectKey}...`,
       error: null,
       queuedMessages: [],
+      ...(requestedSize ? { requestedSize } : {}),
       ...(linkOrigin ? { linkOrigin } : {}),
       ...(delegatedFrom ? { delegatedFrom } : {}),
     };
@@ -3270,11 +3292,11 @@ export class HubMcpHandler {
       creationSource: "mcp",
       threadId,
       projectId,
-      title,
+      title: effectiveTitle,
       runtimeMode,
       interactionMode,
       workspaceStrategy: workspaceStrategy ?? { type: "root" },
-      ...(message ? { initialMessage: { text: message, attachments: [] } } : {}),
+      ...(effectiveMessage ? { initialMessage: { text: effectiveMessage, attachments: [] } } : {}),
       modelSelection,
     };
     this.bridge.registerPendingLaunch({
@@ -3311,14 +3333,19 @@ export class HubMcpHandler {
   private async runAsyncLaunch(pending: HubPendingLaunch): Promise<void> {
     let sb: HubSandboxRecord | null = null;
     try {
-      sb = await this.bridge.spawnSandboxForThread(pending.projectKey, pending.threadId, (update) => {
-        if (pending.cancelled) return;
-        if (update.sandboxId !== undefined) pending.sandboxId = update.sandboxId;
-        if (update.phase) pending.phase = update.phase;
-        pending.step = update.step;
-        pending.updatedAt = new Date().toISOString();
-        this.bridge.updatePendingLaunch(pending.threadId, update);
-      });
+      sb = await this.bridge.spawnSandboxForThread(
+        pending.projectKey,
+        pending.threadId,
+        (update) => {
+          if (pending.cancelled) return;
+          if (update.sandboxId !== undefined) pending.sandboxId = update.sandboxId;
+          if (update.phase) pending.phase = update.phase;
+          pending.step = update.step;
+          pending.updatedAt = new Date().toISOString();
+          this.bridge.updatePendingLaunch(pending.threadId, update);
+        },
+        pending.requestedSize,
+      );
 
       if (pending.cancelled) {
         await this.destroyCancelledLaunchSandbox(pending, sb.sandboxId);

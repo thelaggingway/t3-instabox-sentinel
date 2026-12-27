@@ -35,6 +35,7 @@ const ENV_BODY_EXACT_ENDPOINTS = new Set([
   "/api/projects",
   "/api/revoke",
   "/api/forget-session",
+  "/api/thread-size",
   "/api/usage/backfill",
   "/api/boat/oauth/start",
   "/api/boat/oauth/org",
@@ -721,6 +722,20 @@ export class ControlPlane {
         if (!envBoatOAuth) return Response.json({ ok: false, error: "Sign in with Boat is not configured" }, { status: 400 });
         await envBoatOAuth.disconnect();
         return Response.json({ ok: true, boatOAuth: envBoatOAuth.getStatus() });
+      }
+
+      if (req.method === "POST" && path === "/api/thread-size") {
+        if (!hub) {
+          return Response.json({ ok: false, error: "Hub mode is not enabled" }, { status: 400 });
+        }
+        const body = (await req.json().catch(() => ({}))) as { threadId?: unknown; size?: unknown };
+        const threadId = typeof body.threadId === "string" ? body.threadId.trim() : "";
+        const size = typeof body.size === "string" ? body.size.trim() : "";
+        const res = hub.reserveThreadSize(threadId, size);
+        if (!res.ok) {
+          return Response.json(res, { status: 400 });
+        }
+        return Response.json({ ok: true, threadId, size: res.size });
       }
 
       if (req.method === "POST" && path === "/api/forget-session") {
