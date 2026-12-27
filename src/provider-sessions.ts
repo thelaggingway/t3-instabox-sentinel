@@ -180,6 +180,13 @@ export const DRIVER_CREDENTIALS: Record<string, DriverCredentialSpec> = {
       { name: "acp-auth.json", homePath: (id) => acpAuthFlagPath(id), companion: true },
     ],
   },
+  "acpRegistry:mistral-vibe": {
+    files: [
+      { name: "oidc_tokens.json", homePath: () => ".vibe/oidc_tokens.json" },
+      { name: "auth_mechanism.json", homePath: () => ".vibe/auth_mechanism.json", companion: true },
+      { name: "acp-auth.json", homePath: (id) => acpAuthFlagPath(id), companion: true },
+    ],
+  },
   codex: {
     files: [
       {
