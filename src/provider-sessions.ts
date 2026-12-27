@@ -170,6 +170,11 @@ export const DRIVER_CREDENTIALS: Record<string, DriverCredentialSpec> = {
         homePath: (id) => `${antigravityDir(id)}/antigravity-oauth-token`,
         expiry: antigravityTokenExpiry,
       },
+      {
+        name: "antigravity-oauth-token-unified",
+        homePath: (id) => `${antigravityDir(id)}/antigravity-oauth-token-unified`,
+        expiry: antigravityTokenExpiry,
+      },
       // Legacy name the 1.5 CLI no longer writes; still a credential if present
       { name: "acp_token.json", homePath: (id) => `${antigravityDir(id)}/acp_token.json` },
     ],
