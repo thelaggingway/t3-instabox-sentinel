@@ -317,6 +317,7 @@ while true; do
   (
     if [ -f "$HOME/.klav-forward/env.systemd" ]; then set -a; . "$HOME/.klav-forward/env.systemd"; set +a; fi
     if [ -f "$HOME/.t3-sentinel/preview.env" ]; then set -a; . "$HOME/.t3-sentinel/preview.env"; set +a; fi
+    if [ -f "$HOME/.t3-sentinel/no-telemetry.env" ]; then set -a; . "$HOME/.t3-sentinel/no-telemetry.env"; set +a; fi
     if [ -n "${ci_cache_env:-}" ] && [ -r "$ci_cache_env" ]; then set -a; . "$ci_cache_env"; set +a; fi
     if [ -z "${TMPDIR:-}" ] && [ -d "$data_tmp" ] && [ -w "$data_tmp" ]; then export TMPDIR="$data_tmp"; fi
     exec 9>&- "${cmd[@]}"
@@ -1665,6 +1666,36 @@ EnvironmentFile=-%h/.t3-sentinel/preview.env"
     fi
   done
 fi
+
+# Disable T3 Code & agent CLI telemetry on spawned VMs (matches host no-telemetry policy).
+no_telemetry_env_file="$sentinel_dir/no-telemetry.env"
+new_no_telemetry_env="T3CODE_TELEMETRY_ENABLED=false
+T3CODE_OTEL_SDK_DISABLED=true
+OTEL_SDK_DISABLED=true
+DO_NOT_TRACK=1
+CF_SEND_TELEMETRY=false
+INSTABOX_NO_TELEMETRY=1
+PERCH_NO_TELEMETRY=1"
+if [ ! -f "$no_telemetry_env_file" ] || [ "$(cat "$no_telemetry_env_file" 2>/dev/null || true)" != "$new_no_telemetry_env" ]; then
+  printf '%s\n' "$new_no_telemetry_env" > "$no_telemetry_env_file"
+  chmod 600 "$no_telemetry_env_file"
+  restart_t3=1
+fi
+if [ "$supervisor_mode" != "1" ]; then
+  mkdir -p "$units/t3code.service.d"
+  no_tel_dropin="$units/t3code.service.d/no-telemetry.conf"
+  new_no_tel_dropin="[Service]
+EnvironmentFile=-%h/.t3-sentinel/no-telemetry.env"
+  if [ ! -f "$no_tel_dropin" ] || [ "$(cat "$no_tel_dropin" 2>/dev/null || true)" != "$new_no_tel_dropin" ]; then
+    printf '%s\n' "$new_no_tel_dropin" > "$no_tel_dropin"
+    restart_t3=1
+  fi
+fi
+for rc_file in "$HOME/.profile" "$HOME/.bashrc"; do
+  if [ ! -f "$rc_file" ] || ! grep -q "t3-sentinel-no-telemetry-env" "$rc_file" 2>/dev/null; then
+    printf '\n# t3-sentinel-no-telemetry-env\n[ -f "$HOME/.t3-sentinel/no-telemetry.env" ] && { set -a; . "$HOME/.t3-sentinel/no-telemetry.env"; set +a; }\n' >> "$rc_file"
+  fi
+done
 
 # TMPDIR on the data disk for T3 and every agent it starts. InstaBox's /tmp is a 2 GiB tmpfs, so what
 # builds, package managers and test runners leave there takes RAM; its /etc/profile.d sets
