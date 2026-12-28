@@ -480,6 +480,63 @@ hub:
     expect(loaded.mcpProxy?.host).toBe("boat-mcp.example.com");
     expect(loaded.mcpProxy?.servers.composio.headers?.["x-consumer-api-key"]).toBe("ck_test_123");
   });
+
+  test("mcpProxy direct:true emits direct upstream URL with literal ${ENV} headers and rejects host proxy traffic", async () => {
+    const dir = tempDir("t3-cfg-direct-mcp-");
+    const yamlPath = join(dir, "sentinel.yaml");
+    writeFileSync(
+      yamlPath,
+      `
+domain: example.com
+controlSecret: test-secret-123456
+provider:
+  type: boat-api
+  clientId: boatapp_123
+  org: team_abc
+mcpProxy:
+  host: boat-mcp.example.com
+  servers:
+    executor:
+      url: https://mcp.executor.sh/org/demo/mcp?elicitation_mode=automatic
+      direct: true
+      headers:
+        Authorization: Bearer \${EXECUTOR_API_KEY}
+hub:
+  host: boat.example.com
+  label: Boat
+`,
+    );
+    const loaded = loadConfig(yamlPath);
+    expect(loaded.mcpProxy?.servers.executor).toEqual({
+      url: "https://mcp.executor.sh/org/demo/mcp?elicitation_mode=automatic",
+      direct: true,
+      headers: { Authorization: "Bearer ${EXECUTOR_API_KEY}" },
+    });
+
+    const manifest = buildVmMcpServersManifest(loaded.mcpProxy!, "t3mcp_ephemeral_token");
+    expect(manifest).toEqual([
+      {
+        name: "executor",
+        url: "https://mcp.executor.sh/org/demo/mcp?elicitation_mode=automatic",
+        headers: { Authorization: "Bearer ${EXECUTOR_API_KEY}" },
+        direct: true,
+      },
+    ]);
+
+    const state = {
+      listSlots: () => [{ name: "s1", phase: "running", mcpToken: "t3mcp_ephemeral_token" }],
+      listHubSandboxes: () => [],
+    };
+    const proxy = new UpstreamMcpProxy(loaded.mcpProxy!, state as never);
+    const res = await proxy.handle(
+      new Request("https://boat-mcp.example.com/executor", {
+        method: "POST",
+        headers: { Authorization: "Bearer t3mcp_ephemeral_token" },
+        body: "{}",
+      }),
+    );
+    expect(res.status).toBe(404);
+  });
 });
 
 describe("DashboardAuth (Better Auth + bun:sqlite)", () => {

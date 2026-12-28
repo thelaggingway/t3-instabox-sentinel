@@ -791,8 +791,10 @@ export interface LlmProxyConfig {
 export interface UpstreamMcpServerConfig {
   /** Streamable HTTP MCP server URL (e.g. "https://connect.composio.dev/mcp"). */
   url: string;
-  /** Secret headers injected by Sentinel on every forwarded request (never sent to VMs). */
+  /** Secret headers injected by Sentinel on every forwarded request (never sent to VMs), or `${ENV}` templates when `direct: true`. */
   headers?: Record<string, string>;
+  /** When true, VMs connect directly to `url` and expand `${VAR}` header templates from VM env (e.g. InstaBox Org Secrets proxy placeholders) instead of routing through Sentinel's host proxy. */
+  direct?: boolean;
 }
 
 export interface McpProxyConfig {
@@ -2370,13 +2372,16 @@ export function loadConfig(configPath = process.env.SENTINEL_CONFIG ?? "./sentin
         throw new Error(`Invalid mcpProxy server name "${name}"`);
       }
       const url = requireString(srv?.url, `mcpProxy.servers.${name}.url`);
+      const direct = srv?.direct === true;
       const headers: Record<string, string> = {};
       if (srv?.headers && typeof srv.headers === "object") {
         for (const [hk, hv] of Object.entries(srv.headers)) {
-          headers[hk] = requireSecret(hv, `mcpProxy.servers.${name}.headers.${hk}`);
+          headers[hk] = direct
+            ? requireString(hv, `mcpProxy.servers.${name}.headers.${hk}`)
+            : requireSecret(hv, `mcpProxy.servers.${name}.headers.${hk}`);
         }
       }
-      servers[name] = { url, ...(Object.keys(headers).length > 0 ? { headers } : {}) };
+      servers[name] = { url, ...(direct ? { direct: true } : {}), ...(Object.keys(headers).length > 0 ? { headers } : {}) };
     }
     mcpProxy = {
       host: requireString(parsed.mcpProxy.host, "mcpProxy.host").replace(/^https?:\/\//, "").replace(/\/+$/, "").toLowerCase(),

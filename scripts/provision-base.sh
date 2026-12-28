@@ -400,6 +400,11 @@ t3_service_install() {
     "$t3" service install --allow-downgrade >/dev/null
   fi
 }
+# When GH_TOKEN is delivered via InstaBox Org Secrets proxy (no Bouncer gitconfig), wire `gh` as git's HTTPS credential helper.
+if [ "$BAKE_CLEAN" != "1" ] && [ -n "${GH_TOKEN:-}" ] && [ ! -f "$tmpfs_auth_root/bouncer/gitconfig" ] && command -v gh >/dev/null 2>&1; then
+  gh auth setup-git --hostname github.com >/dev/null 2>&1 || true
+fi
+
 t3_service_reload() {
   [ "$supervisor_mode" = "1" ] || systemctl --user daemon-reload
 }
@@ -1204,7 +1209,12 @@ if [ "$BAKE_CLEAN" = "1" ]; then
 
   # Smoke-test t3 serve & capture real descriptor + auth session templates before wiping per-VM userdata
   t3_service_install
-  t3_service_reload
+  # When GH_TOKEN is delivered via InstaBox Org Secrets proxy (no Bouncer gitconfig), wire `gh` as git's HTTPS credential helper.
+if [ "$BAKE_CLEAN" != "1" ] && [ -n "${GH_TOKEN:-}" ] && [ ! -f "$tmpfs_auth_root/bouncer/gitconfig" ] && command -v gh >/dev/null 2>&1; then
+  gh auth setup-git --hostname github.com >/dev/null 2>&1 || true
+fi
+
+t3_service_reload
   t3_service_restart
   wait_for_t3
 
@@ -1424,6 +1434,16 @@ if [ -f "$sentinel_dir/mcp-servers.json" ]; then
     const manifestPath = process.argv[1];
     const servers = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
     const home = os.homedir();
+    const resolveHeaders = (s) => {
+      const out = {};
+      for (const [k, v] of Object.entries(s.headers || {})) {
+        const str = String(v);
+        out[k] = s.direct
+          ? str.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (_, envName) => process.env[envName] ?? "")
+          : str;
+      }
+      return out;
+    };
     if (Array.isArray(servers) && servers.length > 0) {
       // 1. Claude Code (~/.claude.json -> mcpServers)
       const claudePath = path.join(home, ".claude.json");
@@ -1431,7 +1451,7 @@ if [ -f "$sentinel_dir/mcp-servers.json" ]; then
       try { if (fs.existsSync(claudePath)) claude = JSON.parse(fs.readFileSync(claudePath, "utf8")); } catch {}
       claude.mcpServers = { ...(claude.mcpServers || {}) };
       for (const s of servers) {
-        claude.mcpServers[s.name] = { type: "http", url: s.url, headers: s.headers || {} };
+        claude.mcpServers[s.name] = { type: "http", url: s.url, headers: resolveHeaders(s) };
       }
       fs.writeFileSync(claudePath, JSON.stringify(claude, null, 2), { mode: 0o600 });
 
@@ -1442,7 +1462,7 @@ if [ -f "$sentinel_dir/mcp-servers.json" ]; then
       try { if (fs.existsSync(ocPath)) oc = JSON.parse(fs.readFileSync(ocPath, "utf8")); } catch {}
       oc.mcp = { ...(oc.mcp || {}) };
       for (const s of servers) {
-        oc.mcp[s.name] = { type: "remote", url: s.url, headers: s.headers || {}, enabled: true };
+        oc.mcp[s.name] = { type: "remote", url: s.url, headers: resolveHeaders(s), enabled: true };
       }
       fs.mkdirSync(ocDir, { recursive: true, mode: 0o700 });
       fs.writeFileSync(ocPath, JSON.stringify(oc, null, 2), { mode: 0o600 });
@@ -1461,7 +1481,7 @@ if [ -f "$sentinel_dir/mcp-servers.json" ]; then
       for (const s of servers) {
         lines.push(`[mcp_servers.${esc(s.name)}]`);
         lines.push(`url = ${esc(s.url)}`);
-        const hdrs = Object.entries(s.headers || {}).map(([k, v]) => `${esc(k)} = ${esc(v)}`).join(", ");
+        const hdrs = Object.entries(resolveHeaders(s)).map(([k, v]) => `${esc(k)} = ${esc(v)}`).join(", ");
         if (hdrs) lines.push(`http_headers = { ${hdrs} }`);
       }
       lines.push(end);
@@ -1474,7 +1494,7 @@ if [ -f "$sentinel_dir/mcp-servers.json" ]; then
       try { if (fs.existsSync(piMcpPath)) piMcp = JSON.parse(fs.readFileSync(piMcpPath, "utf8")); } catch {}
       piMcp.mcpServers = { ...(piMcp.mcpServers || {}) };
       for (const s of servers) {
-        piMcp.mcpServers[s.name] = { type: "http", url: s.url, headers: s.headers || {} };
+        piMcp.mcpServers[s.name] = { type: "http", url: s.url, headers: resolveHeaders(s) };
       }
       fs.mkdirSync(piDir, { recursive: true, mode: 0o700 });
       fs.writeFileSync(piMcpPath, JSON.stringify(piMcp, null, 2), { mode: 0o600 });
@@ -1491,7 +1511,7 @@ if [ -f "$sentinel_dir/mcp-servers.json" ]; then
             transport: {
               type: "http",
               url: s.url,
-              headers: Object.entries(s.headers || {}).map(([name, value]) => ({
+              headers: Object.entries(resolveHeaders(s)).map(([name, value]) => ({
                 name,
                 value: String(value),
                 sensitive: false,
@@ -1735,6 +1755,11 @@ if [ -f "$opener_src" ]; then
   if [ ! -x "$opener_bin" ] || ! cmp -s "$opener_src" "$opener_bin"; then
     install -m 700 "$opener_src" "$opener_bin"
   fi
+fi
+
+# When GH_TOKEN is delivered via InstaBox Org Secrets proxy (no Bouncer gitconfig), wire `gh` as git's HTTPS credential helper.
+if [ "$BAKE_CLEAN" != "1" ] && [ -n "${GH_TOKEN:-}" ] && [ ! -f "$tmpfs_auth_root/bouncer/gitconfig" ] && command -v gh >/dev/null 2>&1; then
+  gh auth setup-git --hostname github.com >/dev/null 2>&1 || true
 fi
 
 t3_service_reload

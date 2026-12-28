@@ -31,23 +31,36 @@ export interface VmMcpServerEntry {
   name: string;
   url: string;
   headers: Record<string, string>;
+  direct?: boolean;
 }
 
 /**
  * Builds the non-secret MCP manifest uploaded into a running VM (`~/.t3-sentinel/mcp-servers.json`).
- * Every server points at Sentinel's zero-trust MCP proxy with that VM's ephemeral `mcpToken` —
- * real Composio / Klav / SaaS keys never leave the Sentinel host.
+ * Proxied servers point at Sentinel's zero-trust MCP proxy with that VM's ephemeral `mcpToken`;
+ * `direct: true` servers point directly at the upstream URL with `${VAR}` templates expanded from
+ * the VM's own proxy-secret placeholders (e.g. InstaBox Org Secrets) to avoid host hairpins.
  */
 export function buildVmMcpServersManifest(cfg: McpProxyConfig, mcpToken: string): VmMcpServerEntry[] {
   return Object.keys(cfg.servers)
     .sort()
-    .map((name) => ({
-      name,
-      url: `https://${cfg.host}/${encodeURIComponent(name)}`,
-      headers: {
-        Authorization: `Bearer ${mcpToken}`,
-      },
-    }));
+    .map((name) => {
+      const srv = cfg.servers[name]!;
+      if (srv.direct) {
+        return {
+          name,
+          url: srv.url,
+          headers: { ...(srv.headers ?? {}) },
+          direct: true,
+        };
+      }
+      return {
+        name,
+        url: `https://${cfg.host}/${encodeURIComponent(name)}`,
+        headers: {
+          Authorization: `Bearer ${mcpToken}`,
+        },
+      };
+    });
 }
 
 /**
@@ -110,7 +123,7 @@ export class UpstreamMcpProxy {
     const segments = url.pathname.replace(/^\/+/, "").split("/");
     const serverName = decodeURIComponent(segments[0] ?? "");
     const targetCfg = serverName ? this.cfg.servers[serverName] : undefined;
-    if (!targetCfg) {
+    if (!targetCfg || targetCfg.direct) {
       return applySecurityHeaders(
         Response.json({ error: "unknown_mcp_server", server: serverName || null }, { status: 404 }),
       );
