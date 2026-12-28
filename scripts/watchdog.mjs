@@ -1806,6 +1806,12 @@ async function notifySentinel(event, detail = {}, answer = null) {
       headers: {
         "content-type": "application/json",
         authorization: `Bearer ${config.watchdogSecret}`,
+        ...(config.cfAccessClientId && config.cfAccessClientSecret
+          ? {
+              "CF-Access-Client-Id": config.cfAccessClientId,
+              "CF-Access-Client-Secret": config.cfAccessClientSecret,
+            }
+          : {}),
       },
       body: JSON.stringify({
         slot: config.slot,

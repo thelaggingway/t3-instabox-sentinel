@@ -1766,6 +1766,12 @@ export class LifecycleManager {
         sandboxId,
         callbackUrl: `https://${this.config.controlHost}/internal/watchdog`,
         watchdogSecret,
+        ...(process.env.CF_ACCESS_WATCHDOG_CLIENT_ID?.trim() && process.env.CF_ACCESS_WATCHDOG_CLIENT_SECRET?.trim()
+          ? {
+              cfAccessClientId: process.env.CF_ACCESS_WATCHDOG_CLIENT_ID.trim(),
+              cfAccessClientSecret: process.env.CF_ACCESS_WATCHDOG_CLIENT_SECRET.trim(),
+            }
+          : {}),
         sleepAfterSecs: this.config.boat.sleepAfterSecs,
         archiveGraceSecs: this.config.boat.archiveGraceSecs,
         deleteWhen: this.config.boat.deleteWhen,
